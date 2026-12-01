@@ -128,7 +128,7 @@ def cell(tmp_path, monkeypatch):
     joined: list[int] = []
     monkeypatch.setattr(coupled_live, "_child_setup", lambda *a, **k: None)
     monkeypatch.setattr(coupled_live, "_make_cgroups", lambda weights: None)
-    monkeypatch.setattr(coupled_live, "_join", lambda cg, pid: joined.append(pid))
+    monkeypatch.setattr(coupled_live, "_join", lambda cg, pid: (joined.append(pid), time.sleep(run.join_delay)))
     monkeypatch.setattr(coupled_live, "_remove_cgroups", lambda: None)
     monkeypatch.setattr(coupled_live, "_verify_cgroups", lambda *a: "scanner=/s attacker=/ax1")
     monkeypatch.setattr(coupled_live, "LOCK_WAIT_S", 0)  # skip V2's lock wait
@@ -149,6 +149,7 @@ def cell(tmp_path, monkeypatch):
         return coupled_live.run_cell(args, coupled_live.Cell(condition, "eevdf", "shared", hogs))
 
     run.joined = joined
+    run.join_delay = 0.0
     return run
 
 
@@ -467,3 +468,15 @@ def test_verify_cgroups_names_a_process_outside_its_group(monkeypatch):
         coupled_live._verify_cgroups(1, "system", [2, 3], "user")
     with pytest.raises(ValueError, match="scanner pid 2"):
         coupled_live._verify_cgroups(2, "system", [2], "user")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="stand-ins need /bin/sh and SIGINT")
+def test_scans_written_while_the_hogs_start_are_not_counted(cell):
+    # 256 hogs on a saturated core took seconds to start (smoke run, 2026-12-01),
+    # and the window counted the scans that piled up meanwhile: 164 scans in 3 s
+    # at a 37 ms interval. Here a scan every 10 ms, a 0.5 s spawn, a 0.6 s window.
+    cell.join_delay = 0.25  # the attacker's join, then the one hog's
+    row = cell("import time\n"
+               "for i in range(300): print(f'scan {i} found=1 scan_ms= 0.30', flush=True); time.sleep(0.01)\n")
+    assert row["scans"] <= 0.6 / 0.01 + 5, row["scans"]
+    assert all(_gone(p) for p in cell.joined)

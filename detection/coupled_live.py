@@ -23,12 +23,14 @@ import argparse
 import csv
 import ctypes
 import os
+import queue
 import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import deque
 from collections.abc import Iterable
@@ -307,10 +309,21 @@ class CellFailed(RuntimeError):
     """The scanner or the attacker stopped early, so the cell measured nothing."""
 
 
+def _pump(stream, q: queue.Queue) -> None:
+    """Stamp each line with the time it arrives, then None at end of output.
+    It runs from the scanner's start, so lines written while the harness is
+    busy (spawning hogs) still carry the time they were written, not the time
+    the harness got round to reading them."""
+    for line in stream:
+        q.put((time.monotonic(), line))
+    q.put((time.monotonic(), None))
+
+
 def run_cell(args: argparse.Namespace, cell: Cell) -> dict:
     """One run on one core. The scanner is already scanning when the attack
-    starts: the hogs begin after its first scan, and only scans in the next
-    `args.seconds` count, timed as their lines arrive. Raises CellFailed if the
+    starts: the hogs begin after its first scan, and only scans whose lines
+    arrive in the `args.seconds` after the last hog has started count (a
+    thread stamps each line as it arrives). Raises CellFailed if the
     scanner never scans, the scanner or attacker stops before the window ends
     (so a failure can't read as starvation), or a dropped child is still
     privileged. Every child is stopped on the way out, whatever happens."""
@@ -323,6 +336,8 @@ def run_cell(args: argparse.Namespace, cell: Cell) -> dict:
     other: deque[str] = deque(maxlen=20)  # the scanner's non-scan lines, for errors
     target_out = ""
     checked = 0  # dropped children verified from the harness side
+    stamped: queue.Queue[tuple[float, str | None]] = queue.Queue()
+    pump: threading.Thread | None = None
 
     def failed(why: str) -> CellFailed:
         tail = "".join(other).strip() or "(no other output)"
@@ -367,13 +382,15 @@ def run_cell(args: argparse.Namespace, cell: Cell) -> dict:
         )
         helpers.append(scanner)
         _join(scanner_group, scanner.pid)
-        lines = iter(scanner.stdout.readline, "")
-        for line in lines:
+        pump = threading.Thread(target=_pump, args=(scanner.stdout, stamped), daemon=True)
+        pump.start()
+        while (line := stamped.get()[1]) is not None:
             if _SCAN.match(line.strip()):
                 break
             other.append(line)
         else:
             raise failed("the scanner exited before its first scan")
+        t_spawn = time.monotonic()
         for _ in range(cell.hogs):
             helpers.append(hog := attacker_popen([args.hog_python, "-c", HOG]))
             _join(attacker_group, hog.pid)
@@ -383,27 +400,39 @@ def run_cell(args: argparse.Namespace, cell: Cell) -> dict:
                                         [target.pid, *(h.pid for h in helpers[1:])], attacker_group)
             except (OSError, ValueError) as exc:
                 raise CellFailed(f"{policy}/{condition}: {exc}; no row recorded") from exc
+        t_start = time.monotonic()
+        t_end = t_start + args.seconds
+        if args.unpriv_columns:
             print(f"[cgroups] condition={condition} policy={policy} placement={cell.placement} "
-                  f"hogs={cell.hogs} {where}", flush=True)
-        t_end = time.monotonic() + args.seconds
+                  f"hogs={cell.hogs} {where} spawn_s={t_start - t_spawn:.2f}", flush=True)
         window = []
-        for line in lines:
-            if time.monotonic() > t_end:
+        while True:
+            t, line = stamped.get()
+            if line is None:
+                if t <= t_end:
+                    raise failed("the scanner stopped before the window ended")
+                break
+            if t > t_end:
                 break
             if _SCAN.match(line.strip()):
-                window.append(line)
+                if t >= t_start:  # not one written while the hogs were starting
+                    window.append(line)
             else:
                 other.append(line)
-        if time.monotonic() <= t_end:
-            raise failed("the scanner stopped before the window ended")
         if target.poll() is not None:
             said = (target.stdout.read() if target.stdout else "").strip() or "(no output)"
             raise CellFailed(f"{policy}/{condition}: the attacker exited early "
                              f"(code {target.returncode}); it said:\n{said}")
     finally:
+        # Kill every hog before waiting on any: one at a time, each dying hog
+        # waits its turn on the saturated core, which made 256 take tens of seconds.
         for p in reversed(helpers):
             p.kill()
+        for p in reversed(helpers):
             p.wait()
+        if pump is not None:
+            pump.join(timeout=5)  # the scanner is dead, so its output has ended
+        for p in helpers:
             if p.stdout:
                 p.stdout.close()
         if target is not None:

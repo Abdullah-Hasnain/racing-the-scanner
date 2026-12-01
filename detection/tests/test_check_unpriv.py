@@ -16,13 +16,13 @@ def _run():
         v2 = cond in ("hiding", "coupled")
         row = dict.fromkeys(UNPRIV_FIELDS, 0) | dict(
             run_id="r1", rep=rep, policy=pol, condition=cond, attacker="v2" if v2 else "v1", hogs=hogs,
-            seconds=3.0, scans=80, catches=8, scans_per_s=26.7, p95_scan_ms=0.2,
+            seconds=3.0, interval_s=0.037, scans=80, catches=8, scans_per_s=26.7, p95_scan_ms=0.2,
             v2_faults=30 if v2 else None, attacker_user="rts-attacker", scanner_placement=place,
             priv_check=f"pass:{hogs + 1}")
         rows.append(row)
         s, a, _ = cgroup_layout(pol, place)
         log.append(f"[cgroups] condition={cond} policy={pol} placement={place} hogs={hogs} "
-                   f"scanner=/rts-coupled/{s} attacker=/rts-coupled/{a}x{hogs + 1}")
+                   f"scanner=/rts-coupled/{s} attacker=/rts-coupled/{a}x{hogs + 1} spawn_s=0.01")
     return pd.DataFrame(rows, columns=UNPRIV_FIELDS), "\n".join(log)
 
 
@@ -47,6 +47,8 @@ def test_the_csv_round_trip_keeps_the_reservations_placement(tmp_path):
     (lambda df: df.assign(scans_per_s=df["scans_per_s"].where(df["condition"] != "none", 15.0)),
      "from the root"),
     (lambda df: pd.concat([df, df.iloc[[0]]]), "duplicate"),
+    # The smoke run of 2026-12-01: 164 scans in a 3 s window at a 37 ms interval.
+    (lambda df: df.assign(scans=df["scans"].where(df.index != 7, 164)), "more scans than the window"),
 ])
 def test_each_gate_fails_a_broken_run(break_it, says):
     df, log = _run()

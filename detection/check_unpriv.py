@@ -1,7 +1,7 @@
 """Check an unprivileged coupled_live run (#71) before trusting it.
 
 Gates: every expected cell has exactly one row, every row passed the privilege
-check, every scan rate is above 0, the no-attack rows sit within 25% of the
+check, every scan rate is above 0 and within what the scan interval allows, the no-attack rows sit within 25% of the
 root capture's, and the harness's [cgroups] record shows each process in its
 intended group for every cell. Outliers against a cell's other reps are only
 reported. Used by scripts/run_unpriv.sh after the smoke run and on the real run:
@@ -33,7 +33,7 @@ from detection.coupled_live import (
 BASELINE_TOLERANCE = 0.25
 KEY = ["rep", "condition", "policy", "scanner_placement", "hogs"]
 _CGROUPS = re.compile(r"^\[cgroups\] condition=(\S+) policy=(\S+) placement=(\S+) hogs=(\d+) "
-                      r"scanner=(\S+) attacker=(\S+)x(\d+)$")
+                      r"scanner=(\S+) attacker=(\S+)x(\d+)(?: spawn_s=([\d.]+))?$")
 
 
 def read(path: Path) -> pd.DataFrame:
@@ -57,7 +57,7 @@ def check_cgroups(log: str, hogs: list[int], reps: int) -> list[str]:
     for line in log.splitlines():
         if not (m := _CGROUPS.match(line.strip())):
             continue
-        cond, pol, place, n, scanner, attacker, n_att = m.groups()
+        cond, pol, place, n, scanner, attacker, n_att, _spawn = m.groups()
         key = (cond, pol, place, int(n))
         seen[key] = seen.get(key, 0) + 1
         want_s, want_a, _ = cgroup_layout(pol, place)
@@ -99,6 +99,12 @@ def check_rows(df: pd.DataFrame, hogs: list[int], reps: int, seconds: float,
         problems.append("rows with a negative attacker nice")
     if (df["seconds"] != seconds).any():
         problems.append(f"rows whose window is not {seconds} s")
+    # The scanner sleeps `interval` after every scan, so a window holds at most
+    # seconds/interval + 1 scans; more means lines from outside it were counted.
+    ceiling = df["seconds"] / df["interval_s"] + 1
+    if (over := df[df["scans"] > ceiling]).shape[0]:
+        problems.append(f"{len(over)} rows with more scans than the window can hold: "
+                        f"{over[KEY + ['scans']].values.tolist()[:3]}")
     if (bad := df[~(df["scans_per_s"] > 0)]).shape[0]:
         problems.append(f"{len(bad)} rows with scans_per_s <= 0: {bad[KEY].values.tolist()[:3]}")
     none = df[df["condition"] == "none"]["scans_per_s"]
