@@ -323,3 +323,39 @@ def test_g3_warns_when_the_sim_conditions_csv_is_missing(dirs, tmp_path, capsys)
 def test_default_paths_are_anchored_to_the_repo_root():
     repo = mg.Path(mg.__file__).resolve().parent.parent
     assert mg._default_dir("RTS_NOT_SET_ANYWHERE", "results") == repo / "results"
+
+
+def _unpriv_csv(d):
+    rows = []
+    for rep in range(2):
+        for cond in ["none", "starvation", "hiding", "coupled"]:
+            for hogs in ([1, 16] if cond in ("starvation", "coupled") else [0]):
+                for pol, place in [("eevdf", "shared"), ("eevdf", "separate"),
+                                   ("cgroup_weight", "n/a"), ("sched_fifo", "n/a")]:
+                    n = 540 - (hogs * 10 if place == "shared" else 0) - rep
+                    rows.append(dict(rep=rep, condition=cond, policy=pol, scanner_placement=place,
+                                     hogs=hogs, scans_per_s=n / 20, p95_scan_ms=0.2 + hogs / 100,
+                                     catches=n // 10 if cond in ("hiding", "coupled") else n))
+    pd.DataFrame(rows).to_csv(d / "coupled_live_unpriv.csv", index=False)
+
+
+def test_g3_unpriv_summary_takes_median_and_range_over_reps(dirs):
+    res, _ = dirs
+    _unpriv_csv(res)
+    t = mg.g3_unpriv_summary(mg.read_unpriv(res / "coupled_live_unpriv.csv"))
+    v = t.loc[("coupled", "eevdf", "shared", 16), "scans_per_s"]
+    assert (v["min"], v["median"], v["max"]) == (379 / 20, 379.5 / 20, 380 / 20)
+    assert ("none", "cgroup_weight", "n/a", 0) in t.index
+
+
+def test_g3_unprivileged_writes_and_skips(dirs, tmp_path):
+    _, fig = dirs
+    assert mg.g3_unprivileged() is False
+    cap = tmp_path / "captured"
+    cap.mkdir()
+    _unpriv_csv(cap)
+    pd.DataFrame(dict(policy="eevdf", condition=["starvation", "coupled"], attacker_nice=-20, hogs=4,
+                      scans_per_s=[2.6, 4.2], p95_scan_ms=[0.42, 0.23], catches=[52, 15]),
+                 ).to_csv(cap / "coupled_live.csv", index=False)  # the nice -20 reference points
+    assert mg.g3_unprivileged() is True
+    assert _png(fig / "G3_unprivileged.png")
