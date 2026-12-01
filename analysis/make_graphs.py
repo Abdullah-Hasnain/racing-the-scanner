@@ -1,7 +1,7 @@
-"""Build the figures G1-G6 from the CSVs in results/.
+"""Build the figures G1-G6 (plus G3_unprivileged) from the CSVs in results/.
 
 CSVs that need root or a real kernel (g1_scan.csv, g2_pareto.csv, coupled_live.csv,
-detection_g5.csv) fall back to their committed copies in captured/ when results/
+coupled_live_unpriv.csv, detection_g5.csv) fall back to their committed copies in captured/ when results/
 has none. Every figure skips with a clear message when its CSV is missing.
 
 Usage (see analysis/README.md):
@@ -199,6 +199,100 @@ def g3_attack_conditions() -> bool:
     fig.tight_layout(rect=(0, 0, 1, 0.84))
     out = _save(fig, "G3_attack_conditions.png")
     print(f"[G3] wrote {out}")
+    return True
+
+
+# (policy, placement) -> label, colour, marker, line style. Colour is backed by
+# marker and line style, since two of these fall under 3:1 contrast on white.
+UNPRIV_SERIES = {
+    ("eevdf", "shared"): ("EEVDF, scanner in the attacker's cgroup", "#257de0", "o", "-"),
+    ("eevdf", "separate"): ("EEVDF, scanner in a sibling 'system' cgroup", "#f47230", "s", "--"),
+    ("cgroup_weight", "n/a"): ("cpu.weight 10000 (reservation)", "#00b894", "^", "-."),
+    ("sched_fifo", "n/a"): ("SCHED_FIFO (reservation)", "#6a4ce2", "D", ":"),
+}
+UNPRIV_METRICS = [("scans_per_s", "scans/s"), ("p95_scan_ms", "p95 scan time (ms)"),
+                  ("catches", "V2 catches per window")]
+
+
+def read_unpriv(src: Path) -> pd.DataFrame:
+    """The reservation rows' placement is the string "n/a", which pandas would
+    otherwise read as a missing value and drop from every groupby."""
+    return pd.read_csv(src, keep_default_na=False, na_values=[""])
+
+
+def g3_unpriv_summary(df: pd.DataFrame) -> pd.DataFrame:
+    """Median, min and max over reps of each metric, per condition, policy,
+    placement and hog count, for the unprivileged attacker run (#71)."""
+    g = df.groupby(["condition", "policy", "scanner_placement", "hogs"])
+    return g[[m for m, _ in UNPRIV_METRICS]].agg(["median", "min", "max"])
+
+
+def g3_unprivileged() -> bool:
+    """G3 (unprivileged): scans/s, p95 scan time and V2 catches against the number
+    of nice-0 hogs an ordinary-user attacker starts, one line per (policy, placement).
+    The root nice -20 run from coupled_live.csv is marked at its 4 hogs."""
+    src = _src("coupled_live_unpriv.csv")
+    if src is None:
+        print("[G3u] skip: run detection/coupled_live.py --attacker-user ... as root "
+              "(docs/unprivileged-attacker.md)")
+        return False
+    df = read_unpriv(src)
+    t = g3_unpriv_summary(df)
+    base = df[df["condition"].isin(["none", "hiding"])].groupby("condition")[["scans_per_s", "catches"]].median()
+    old_src = _src("coupled_live.csv")
+    old = pd.read_csv(old_src) if old_src else None
+    if old is not None:
+        if "attacker_nice" in old:
+            old = old[old["attacker_nice"] < 0]
+        old = old[old["policy"] == "eevdf"].groupby("condition")[
+            ["scans_per_s", "p95_scan_ms", "catches", "hogs"]].median()
+
+    conds = ["starvation", "coupled"]
+    fig, axes = plt.subplots(len(UNPRIV_METRICS), len(conds), figsize=(11, 9.5), sharex=True)
+    for col, cond in enumerate(conds):
+        axes[0, col].set_title(f"{cond} ({'V1' if cond == 'starvation' else 'V2'} + hogs)")
+        for row, (metric, label) in enumerate(UNPRIV_METRICS):
+            ax = axes[row, col]
+            if metric == "catches" and cond == "starvation":
+                ax.text(0.5, 0.5, "V1 never hides: every scan catches it", ha="center", va="center",
+                        transform=ax.transAxes, color="#555", fontsize=9)
+                ax.set_yticks([])
+                continue
+            for (pol, place), (_, color, marker, ls) in UNPRIV_SERIES.items():
+                try:
+                    v = t.loc[(cond, pol, place)][metric]
+                except KeyError:
+                    continue
+                ax.errorbar(v.index, v["median"], yerr=[v["median"] - v["min"], v["max"] - v["median"]],
+                            color=color, marker=marker, ls=ls, lw=2, ms=7, capsize=3, elinewidth=1)
+            ref = {"scans_per_s": "none", "catches": "hiding"}.get(metric)
+            if ref in base.index:
+                ax.axhline(base.loc[ref, metric], color="#999", lw=1, ls=(0, (1, 3)))
+            if old is not None and cond in old.index:
+                ax.plot(old.loc[cond, "hogs"], old.loc[cond, metric], "kx", ms=10, mew=2)
+            ax.set_xscale("log", base=2)
+            ax.set_ylim(bottom=0)
+            ax.grid(axis="y", color="#eee")
+            if col == 0 or (metric == "catches"):
+                ax.set_ylabel(label)
+        axes[-1, col].set_xlabel("nice-0 hogs the attacker starts (log scale)")
+        hogs = sorted(df.loc[df["condition"] == cond, "hogs"].unique())
+        axes[-1, col].set_xticks(hogs, [str(h) for h in hogs])
+    from matplotlib.lines import Line2D
+
+    handles = [Line2D([], [], color=c, marker=m, ls=ls, lw=2, label=lab)
+               for lab, c, m, ls in UNPRIV_SERIES.values()]
+    handles += [Line2D([], [], color="#999", lw=1, ls=(0, (1, 3)),
+                       label="no hogs (none / hiding), median of all rows"),
+                Line2D([], [], color="k", marker="x", ls="", ms=9, mew=2,
+                       label="root attacker at nice -20, EEVDF shared (coupled_live.csv)")]
+    fig.suptitle("G3 (unprivileged): an ordinary-user attacker on one core, median and range over reps",
+                 fontsize=11)
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.955), ncol=2, fontsize=8,
+               frameon=False)
+    fig.tight_layout(rect=(0, 0, 1, 0.9))
+    out = _save(fig, "G3_unprivileged.png")
+    print(f"[G3u] wrote {out}")
     return True
 
 
@@ -448,6 +542,7 @@ def main() -> int:
     g1_catch_rate()
     g2_pareto()
     g3_attack_conditions()
+    g3_unprivileged()
     g5_detection()
     g6_overhead()
     return 0
