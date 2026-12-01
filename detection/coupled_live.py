@@ -63,6 +63,10 @@ CONDITIONS = {
 }
 ATTACKER_ARGS = {"v1": [], "v2": ["--duration", "0"]}  # both run until signalled
 CGROUP = Path("/sys/fs/cgroup/rts-coupled")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+# A sched_ext scheduler (the scx package can start one at boot) replaces EEVDF
+# for every task, so the eevdf rows would not be EEVDF.
+SCHED_EXT_STATE = Path("/sys/kernel/sched_ext/state")
 MONITOR_WEIGHT, ATTACKER_WEIGHT = 10000, 100
 DEFAULT_WEIGHT = 100  # cgroup v2's default cpu.weight, as system.slice and user.slice have
 # Where the scanner sits under stock EEVDF (#71): in the attacker's cgroup, or in
@@ -241,6 +245,41 @@ def _join(group: str, pid: int) -> None:
     (CGROUP / group / "cgroup.procs").write_text(str(pid))
 
 
+def cgroup_of(text: str) -> str:
+    """The cgroup v2 path from /proc/<pid>/cgroup text ("0::/rts-coupled/user")."""
+    for line in text.splitlines():
+        if line.startswith("0::"):
+            return line[3:]
+    raise ValueError("no cgroup v2 line")
+
+
+def _verify_cgroups(scanner_pid: int, scanner_group: str, attacker_pids: list[int],
+                    attacker_group: str) -> str:
+    """Read where the scanner and every attacker process really are, from
+    /proc/<pid>/cgroup, and return the record line. Raises ValueError on a
+    process outside its group."""
+    def where(pid: int) -> str:
+        return cgroup_of(Path(f"/proc/{pid}/cgroup").read_text())
+
+    want_s = f"/{(CGROUP / scanner_group).relative_to(CGROUP_ROOT)}"
+    want_a = f"/{(CGROUP / attacker_group).relative_to(CGROUP_ROOT)}"
+    if (got := where(scanner_pid)) != want_s:
+        raise ValueError(f"scanner pid {scanner_pid} is in {got}, not {want_s}")
+    for pid in attacker_pids:
+        if (got := where(pid)) != want_a:
+            raise ValueError(f"attacker pid {pid} is in {got}, not {want_a}")
+    return f"scanner={want_s} attacker={want_a}x{len(attacker_pids)}"
+
+
+def check_sched_ext(path: Path | None = None) -> None:
+    """Refuse to run while a sched_ext scheduler is loaded. A kernel without
+    sched_ext has no state file and always runs EEVDF."""
+    path = path or SCHED_EXT_STATE
+    if path.exists() and (state := path.read_text().strip()) != "disabled":
+        sys.exit(f"sched_ext is {state!r} ({path}), so the eevdf rows would not be EEVDF; "
+                 "stop the sched_ext scheduler (e.g. systemctl stop scx.service) first")
+
+
 def scanner_command(repo: str, pid: int, interval: float, duration: float) -> list[str]:
     """The live scanner without its entropy pass (it makes each scan ~40x slower,
     #47), which is closest to the pre-#45 scanner the README table first used,
@@ -338,6 +377,14 @@ def run_cell(args: argparse.Namespace, cell: Cell) -> dict:
         for _ in range(cell.hogs):
             helpers.append(hog := attacker_popen([args.hog_python, "-c", HOG]))
             _join(attacker_group, hog.pid)
+        if args.unpriv_columns:  # record where every process really is
+            try:
+                where = _verify_cgroups(scanner.pid, scanner_group,
+                                        [target.pid, *(h.pid for h in helpers[1:])], attacker_group)
+            except (OSError, ValueError) as exc:
+                raise CellFailed(f"{policy}/{condition}: {exc}; no row recorded") from exc
+            print(f"[cgroups] condition={condition} policy={policy} placement={cell.placement} "
+                  f"hogs={cell.hogs} {where}", flush=True)
         t_end = time.monotonic() + args.seconds
         window = []
         for line in lines:
@@ -497,6 +544,7 @@ def main(argv: list[str] | None = None) -> int:
     placements = args.scanner_placement or ["shared"]
     if args.cpu not in os.sched_getaffinity(0):
         sys.exit(f"CPU {args.cpu} is not available here; pick one of {sorted(os.sched_getaffinity(0))}")
+    check_sched_ext()
     if os.geteuid() != 0:
         sys.exit(f"needs root; run: pkexec {sys.executable} {Path(__file__).resolve()} "
                  f"--repo {Path(args.repo).resolve()}")
@@ -526,6 +574,7 @@ def main(argv: list[str] | None = None) -> int:
         cells = build_matrix(args.conditions, args.policies, placements, args.hogs)
         for rep in range(args.reps):
             for cell in cells:
+                check_sched_ext()  # a scheduler loaded mid-run would change the rows after it
                 row = {"run_id": run_id, "rep": rep, **run_cell(args, cell)}
                 print(row, flush=True)
                 _write(row, out)

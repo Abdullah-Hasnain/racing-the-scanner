@@ -130,6 +130,7 @@ def cell(tmp_path, monkeypatch):
     monkeypatch.setattr(coupled_live, "_make_cgroups", lambda weights: None)
     monkeypatch.setattr(coupled_live, "_join", lambda cg, pid: joined.append(pid))
     monkeypatch.setattr(coupled_live, "_remove_cgroups", lambda: None)
+    monkeypatch.setattr(coupled_live, "_verify_cgroups", lambda *a: "scanner=/s attacker=/ax1")
     monkeypatch.setattr(coupled_live, "LOCK_WAIT_S", 0)  # skip V2's lock wait
     monkeypatch.setenv("RTS_STANDIN_READY", str(tmp_path / "attacker.ready"))
 
@@ -403,6 +404,7 @@ def test_default_main_runs_the_original_sweep_and_columns(tmp_path, monkeypatch)
 
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(os, "sched_setaffinity", lambda *a: None)
+    monkeypatch.setattr(coupled_live, "check_sched_ext", lambda: None)
     monkeypatch.setattr(coupled_live.signal, "signal", lambda *a: None)
     monkeypatch.setattr(coupled_live, "run_cell", fake_cell)
     out = tmp_path / "c.csv"
@@ -422,3 +424,46 @@ def test_unpriv_columns_follow_the_original_ones(cell):
     assert list(row) == coupled_live.UNPRIV_FIELDS[2:]
     assert coupled_live.UNPRIV_FIELDS[:16] == ORIGINAL_FIELDS
     assert (row["attacker_user"], row["scanner_placement"], row["priv_check"]) == ("", "shared", "not_dropped")
+
+
+@pytest.mark.parametrize("state", ["enabled", "enabling", "disabling"])
+def test_a_loaded_sched_ext_scheduler_is_refused(tmp_path, state):
+    f = tmp_path / "state"
+    f.write_text(state + "\n")
+    with pytest.raises(SystemExit, match="not be EEVDF"):
+        coupled_live.check_sched_ext(f)
+
+
+def test_eevdf_or_no_sched_ext_is_accepted(tmp_path):
+    f = tmp_path / "state"
+    f.write_text("disabled\n")
+    coupled_live.check_sched_ext(f)
+    coupled_live.check_sched_ext(tmp_path / "absent")  # a kernel built without sched_ext
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs Linux sched_getaffinity")
+def test_main_refuses_to_start_under_sched_ext(tmp_path, monkeypatch):
+    f = tmp_path / "state"
+    f.write_text("enabled\n")
+    monkeypatch.setattr(coupled_live, "SCHED_EXT_STATE", f)
+    with pytest.raises(SystemExit, match="not be EEVDF"):
+        coupled_live.main(["--cpu", str(min(os.sched_getaffinity(0)))])
+
+
+def test_cgroup_of_reads_the_v2_line():
+    assert coupled_live.cgroup_of("0::/rts-coupled/system\n") == "/rts-coupled/system"
+    assert coupled_live.cgroup_of("12:cpu:/old\n0::/rts-coupled/user\n") == "/rts-coupled/user"
+    with pytest.raises(ValueError):
+        coupled_live.cgroup_of("12:cpu:/old\n")
+
+
+def test_verify_cgroups_names_a_process_outside_its_group(monkeypatch):
+    where = {1: "/rts-coupled/system", 2: "/rts-coupled/user", 3: "/user.slice"}
+    monkeypatch.setattr(coupled_live.Path, "read_text",
+                        lambda self: f"0::{where[int(self.parts[2])]}\n")
+    assert coupled_live._verify_cgroups(1, "system", [2], "user") == \
+        "scanner=/rts-coupled/system attacker=/rts-coupled/userx1"
+    with pytest.raises(ValueError, match="attacker pid 3 is in /user.slice"):
+        coupled_live._verify_cgroups(1, "system", [2, 3], "user")
+    with pytest.raises(ValueError, match="scanner pid 2"):
+        coupled_live._verify_cgroups(2, "system", [2], "user")
