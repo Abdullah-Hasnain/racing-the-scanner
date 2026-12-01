@@ -10,7 +10,7 @@
 # sched_ext scheduler would replace EEVDF), a smoke run, the automatic checks
 # in detection/check_unpriv.py (any failure stops here, before the real run),
 # then the real run and the same checks on it. Earlier outputs are moved aside,
-# never overwritten.
+# never overwritten, and an earlier run that is still going is stopped first.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,6 +20,20 @@ INVOKER="${PKEXEC_UID:-${SUDO_UID:-}}"
 [ -n "$INVOKER" ] || { echo "start it with pkexec or sudo, so results go back to your user"; exit 1; }
 
 if [ -z "${RTS_DETACHED:-}" ]; then
+  # An earlier run still going would share the core: stop it first. Its harness
+  # cleans up on SIGTERM, and every attacker child dies with it (PDEATHSIG).
+  for u in $(systemctl list-units --plain --no-legend 'rts-unpriv-*' | awk '{print $1}'); do
+    echo "stopping earlier run $u"
+    systemctl stop "$u"
+  done
+  for _ in $(seq 30); do
+    if ! pgrep -u rts-attacker >/dev/null; then break; fi
+    sleep 1
+  done
+  if pgrep -u rts-attacker >/dev/null; then
+    echo "attacker processes from an earlier run are still alive; not starting"
+    exit 1
+  fi
   unit="rts-unpriv-$(date +%Y%m%d-%H%M%S)"
   systemd-run --unit="$unit" --collect --quiet -E RTS_DETACHED=1 -E PKEXEC_UID="$INVOKER" \
     /bin/bash "$SELF"
