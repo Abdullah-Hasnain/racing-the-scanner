@@ -217,6 +217,12 @@ V2's 100 ms period, so scans sample its whole cycle.
   per-scan percentiles) and the harness moved off the measured core; which one
   moved the EEVDF rows is not established. The conclusion does not change.
 
+With an unprivileged attacker (nice 0, no capabilities, 1 to 256 hogs; #71),
+the default systemd-style split of the scanner and the attacker into sibling
+cgroups keeps the scanner at full rate. Sharing one cgroup costs it at most 68%
+of its scans at 256 hogs. See `docs/unprivileged-attacker.md`
+(`--attacker-user`, `--hogs`, `--scanner-placement`, `scripts/run_unpriv.sh`).
+
 ## Benign suite
 
 `benign/run_benign.py` runs the legitimate workloads (Node.js, Go/Java GC,

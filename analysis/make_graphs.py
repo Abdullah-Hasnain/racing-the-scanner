@@ -271,7 +271,7 @@ def g3_unprivileged() -> bool:
             if old is not None and cond in old.index:
                 ax.plot(old.loc[cond, "hogs"], old.loc[cond, metric], "kx", ms=10, mew=2)
             ax.set_xscale("log", base=2)
-            ax.set_ylim(bottom=0)
+            ax.set_ylim(0, ax.get_ylim()[1] * 1.08)  # room for a marker on the top value
             ax.grid(axis="y", color="#eee")
             if col == 0 or (metric == "catches"):
                 ax.set_ylabel(label)
